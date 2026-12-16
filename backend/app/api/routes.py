@@ -19,7 +19,6 @@ from app.matching.scorer import score_trend_fit
 from app.reports.exporter import render_markdown_report
 from app.workers.pipeline import heavy_pipeline_queue_position, reserve_heavy_pipeline_ticket, run_queued_analysis_pipeline
 from app.collectors.reference_finder import find_reference_videos
-from app.media.screenshot import get_cached_profile_screenshot
 from app.media.thumbnails import get_video_thumbnail
 from app.schemas.contracts import (
     AnalysisCreateRequest,
@@ -466,7 +465,6 @@ def _build_report_for_job(job_id: UUID) -> AnalysisReport:
             "Hiệu quả phụ thuộc vào chất lượng nội dung, thời điểm đăng và phản ứng của khán giả."
         ),
         analyzed_videos=analyzed_videos,
-        profile_screenshot=get_cached_profile_screenshot(ch["username"]),
         reference_videos=ref_videos,
         reference_discovery_note=ref_note,
         channel_diagnosis=generate_channel_diagnosis(

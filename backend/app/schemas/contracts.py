@@ -281,7 +281,6 @@ class AnalysisReport(BaseModel):
     channel_summary: dict[str, Any] | None = None
     growth_disclaimer: str | None = None
     analyzed_videos: list[AnalyzedVideoOut] = Field(default_factory=list)
-    profile_screenshot: ProfileScreenshotOut | None = None
     reference_videos: list[ReferenceVideoOut] = Field(default_factory=list)
     reference_discovery_note: str | None = None
     channel_diagnosis: ChannelDiagnosisOut | None = None

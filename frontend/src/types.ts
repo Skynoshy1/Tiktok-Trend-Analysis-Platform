@@ -121,12 +121,6 @@ export interface AnalysisReport {
       evidence_text: string;
     }[];
   } | null;
-  profile_screenshot?: {
-    status: string;
-    image_url?: string | null;
-    captured_at?: string | null;
-    message?: string | null;
-  } | null;
 }
 
 export interface ReferenceVideoOut {
