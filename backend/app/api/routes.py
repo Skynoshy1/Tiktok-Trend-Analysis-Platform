@@ -1,5 +1,6 @@
 import os
 import re
+import threading
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
@@ -16,7 +17,7 @@ from app.ideation.trend_briefs import (
 )
 from app.matching.scorer import score_trend_fit
 from app.reports.exporter import render_markdown_report
-from app.workers.pipeline import run_live_analysis_pipeline
+from app.workers.pipeline import heavy_pipeline_queue_position, reserve_heavy_pipeline_ticket, run_queued_analysis_pipeline
 from app.collectors.reference_finder import find_reference_videos
 from app.media.screenshot import get_cached_profile_screenshot
 from app.media.thumbnails import get_video_thumbnail
@@ -37,6 +38,7 @@ from app.schemas.contracts import (
 )
 
 router = APIRouter(prefix="/api", tags=["tikpulse"])
+_ANALYSIS_CREATE_LOCK = threading.Lock()
 
 
 NICHE_VI_LABELS: dict[str, str] = {
@@ -63,23 +65,26 @@ def _parse_username(raw: str) -> str:
 
 @router.post("/analyses", response_model=AnalysisJobOut, status_code=202)
 def create_analysis(payload: AnalysisCreateRequest, background_tasks: BackgroundTasks) -> AnalysisJobOut:
+    with _ANALYSIS_CREATE_LOCK:
+        return _create_analysis_locked(payload, background_tasks)
+
+
+def _create_analysis_locked(payload: AnalysisCreateRequest, background_tasks: BackgroundTasks) -> AnalysisJobOut:
     clean_username = _parse_username(payload.channel_input)
     if not clean_username:
         raise HTTPException(status_code=422, detail="Vui lòng nhập TikTok @username hoặc URL hợp lệ.")
 
-    # Deduplicate active jobs for the same channel (only if updated within last 5 minutes)
-    from datetime import datetime, timedelta, timezone
-    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    # Never create a second active or waiting job for the same channel.
     active_res = (
         supabase.table("analysis_jobs")
         .select("id, status, current_step, progress_pct, is_demo")
         .eq("requested_username", clean_username)
         .in_("status", ["queued", "validating_channel", "collecting_videos", "transcribing_audio", "analyzing_dna"])
-        .gte("created_at", cutoff)
+        .order("created_at")
         .limit(1)
         .execute()
     )
-    if active_res.data and not payload.force_refresh:
+    if active_res.data:
         j = active_res.data[0]
         return AnalysisJobOut(
             job_id=UUID(j["id"]),
@@ -112,12 +117,14 @@ def create_analysis(payload: AnalysisCreateRequest, background_tasks: Background
         "is_demo": False,
     }
     supabase.table("analysis_jobs").insert(row).execute()
-    background_tasks.add_task(run_live_analysis_pipeline, job_id, clean_username, payload.force_refresh)
+    ticket = reserve_heavy_pipeline_ticket(job_id)
+    queue_position = heavy_pipeline_queue_position(ticket)
+    background_tasks.add_task(run_queued_analysis_pipeline, job_id, clean_username, payload.force_refresh, ticket)
 
     return AnalysisJobOut(
         job_id=UUID(job_id),
         status=JobStatus.QUEUED,
-        current_step="Đang khởi tạo phân tích...",
+        current_step=f"Đang chờ lượt phân tích nặng (vị trí {queue_position})",
         progress_pct=0,
         is_demo=False,
     )

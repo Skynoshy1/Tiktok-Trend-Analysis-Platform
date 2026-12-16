@@ -2,10 +2,12 @@ import asyncio
 import math
 import os
 import shutil
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from collections import deque
 
 import numpy as np
 import yt_dlp
@@ -22,7 +24,54 @@ from app.schemas.contracts import JobStatus, Niche
 ASR_CONCURRENCY = max(1, int(os.getenv("ASR_CONCURRENCY", "1")))
 ASR_CPU_THREADS = max(1, int(os.getenv("ASR_CPU_THREADS", "2")))
 _ASR_MODEL: WhisperModel | None = None
-_HEAVY_PIPELINE_SEMAPHORE = asyncio.Semaphore(1)
+_HEAVY_PIPELINE_CONDITION = threading.Condition()
+_HEAVY_PIPELINE_WAITERS: deque[tuple[int, str]] = deque()
+_HEAVY_PIPELINE_NEXT_TICKET = 0
+
+
+def reserve_heavy_pipeline_ticket(job_id: str) -> int:
+    global _HEAVY_PIPELINE_NEXT_TICKET
+    with _HEAVY_PIPELINE_CONDITION:
+        ticket = _HEAVY_PIPELINE_NEXT_TICKET
+        _HEAVY_PIPELINE_NEXT_TICKET += 1
+        _HEAVY_PIPELINE_WAITERS.append((ticket, job_id))
+        return ticket
+
+
+def heavy_pipeline_queue_position(ticket: int) -> int:
+    with _HEAVY_PIPELINE_CONDITION:
+        return next((i + 1 for i, (queued_ticket, _) in enumerate(_HEAVY_PIPELINE_WAITERS) if queued_ticket == ticket), 1)
+
+
+def run_queued_analysis_pipeline(job_id: str, username: str, force_refresh: bool, ticket: int) -> dict:
+    global _HEAVY_PIPELINE_WAITERS
+    try:
+        position = heavy_pipeline_queue_position(ticket)
+        _update_job(job_id, JobStatus.QUEUED, f"Đang chờ lượt phân tích nặng (vị trí {position})", 0)
+        with _HEAVY_PIPELINE_CONDITION:
+            while not _HEAVY_PIPELINE_WAITERS or _HEAVY_PIPELINE_WAITERS[0][0] != ticket:
+                _HEAVY_PIPELINE_CONDITION.wait()
+        try:
+            return run_live_analysis_pipeline(job_id, username, force_refresh)
+        except Exception as exc:
+            _update_job(
+                job_id, JobStatus.FAILED, "Lượt phân tích thất bại; lượt chờ tiếp theo sẽ tiếp tục", 100,
+                error_code="PIPELINE_FAILED", error_message=f"Lỗi xử lý ({type(exc).__name__}).", finished=True,
+            )
+            raise
+        finally:
+            with _HEAVY_PIPELINE_CONDITION:
+                if _HEAVY_PIPELINE_WAITERS and _HEAVY_PIPELINE_WAITERS[0][0] == ticket:
+                    _HEAVY_PIPELINE_WAITERS.popleft()
+                else:
+                    _HEAVY_PIPELINE_WAITERS = deque(item for item in _HEAVY_PIPELINE_WAITERS if item[0] != ticket)
+                _HEAVY_PIPELINE_CONDITION.notify_all()
+    except BaseException:
+        # A cancelled waiter must also leave the queue so later tickets can proceed.
+        with _HEAVY_PIPELINE_CONDITION:
+            _HEAVY_PIPELINE_WAITERS = deque(item for item in _HEAVY_PIPELINE_WAITERS if item[0] != ticket)
+            _HEAVY_PIPELINE_CONDITION.notify_all()
+        raise
 
 
 def _get_asr_model() -> WhisperModel:
@@ -112,8 +161,8 @@ def _transcribe_one(model: WhisperModel, vid: dict, tmp_dir: Path) -> tuple[str,
             "error_message": f"{type(exc).__name__}: {str(exc)[:200]}",
         }
     finally:
-        if audio_path and audio_path.exists():
-            audio_path.unlink(missing_ok=True)
+        for candidate in tmp_dir.glob(f"{ext_id}.*"):
+            candidate.unlink(missing_ok=True)
 
 
 def _detect_best_niche(vid_embs: dict[str, list[float]]) -> Niche:
@@ -256,36 +305,60 @@ def run_live_analysis_pipeline(job_id: str, username: str, force_refresh: bool =
         .execute()
     ).data
 
-    # 3. ASR with faster-whisper (balanced concurrency) + temp audio cleanup
-    _update_job(job_id, JobStatus.TRANSCRIBING_AUDIO, "Đang nghe và chuyển lời thoại video...", 50, channel_id=channel_id, is_demo=False)
+    # 3. Reuse trustworthy transcripts by original video ID; transcribe only misses/errors.
+    _update_job(job_id, JobStatus.TRANSCRIBING_AUDIO, "\u0110ang ki\u1ec3m tra b\u1ea3n ch\u1eef c\u1ee7a video...", 50, channel_id=channel_id, is_demo=False)
     t_asr = time.perf_counter()
     tmp_dir = Path(__file__).resolve().parents[2] / f"tmp_audio_{job_id[:8]}"
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    asr_model = _get_asr_model()
+    saved_res = supabase.table("transcripts").select(
+        "video_id, raw_text, language, asr_model, confidence, transcription_status"
+    ).in_("video_id", [v["id"] for v in db_vids]).execute() if db_vids else None
+    saved_by_video = {row["video_id"]: row for row in (saved_res.data if saved_res else [])}
+    tr_by_video: dict[str, dict] = {}
+    pending_videos = []
+    reused_count = 0
     asr_counts = {"completed": 0, "no_speech": 0, "failed": 0}
+    for video in db_vids:
+        saved = saved_by_video.get(video["id"])
+        status = saved.get("transcription_status") if saved else None
+        valid = saved is not None and status in {"completed", "no_speech"} and saved.get("raw_text") is not None
+        valid = valid and (status != "completed" or bool(saved.get("raw_text", "").strip()))
+        valid = valid and saved.get("asr_model") == "faster-whisper-base-int8"
+        if valid:
+            tr_by_video[video["id"]] = saved
+            asr_counts[status] += 1
+            reused_count += 1
+        else:
+            pending_videos.append(video)
+
     tr_rows: list[dict] = []
-
-    with ThreadPoolExecutor(max_workers=ASR_CONCURRENCY) as executor:
-        futures = [executor.submit(_transcribe_one, asr_model, v, tmp_dir) for v in db_vids]
-        for fut in as_completed(futures):
-            st, row = fut.result()
-            asr_counts[st] = asr_counts.get(st, 0) + 1
-            tr_rows.append(row)
-
-    remaining_audio = len(list(tmp_dir.glob("*")))
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-    if tr_rows:
-        supabase.table("transcripts").upsert(tr_rows, on_conflict="video_id").execute()
+    try:
+        if pending_videos:
+            asr_model = _get_asr_model()
+            with ThreadPoolExecutor(max_workers=ASR_CONCURRENCY) as executor:
+                futures = [executor.submit(_transcribe_one, asr_model, v, tmp_dir) for v in pending_videos]
+                for fut in as_completed(futures):
+                    st, row = fut.result()
+                    asr_counts[st] += 1
+                    tr_rows.append(row)
+                    tr_by_video[row["video_id"]] = row
+        if tr_rows:
+            supabase.table("transcripts").upsert(tr_rows, on_conflict="video_id").execute()
+    finally:
+        remaining_audio = len(list(tmp_dir.glob("*")))
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     timings["asr_sec"] = round(time.perf_counter() - t_asr, 2)
 
     # 4. Embedding + Auto-niche + Channel DNA
     _update_job(job_id, JobStatus.ANALYZING_DNA, "Đang phân tích phong cách & chủ đề kênh...", 75)
     t_dna = time.perf_counter()
-    tr_map = {r["video_id"]: r.get("raw_text") or "" for r in tr_rows}
-    conf_map = {r["video_id"]: float(r["confidence"]) for r in tr_rows if r.get("confidence") is not None}
+    tr_map = {vid: row.get("raw_text") or "" for vid, row in tr_by_video.items()}
+    conf_map = {vid: float(row["confidence"]) for vid, row in tr_by_video.items() if row.get("confidence") is not None}
     fused = {v["id"]: fuse_video_text(v.get("caption"), v.get("hashtags"), tr_map.get(v["id"])) for v in db_vids}
 
-    vid_embs = encode_and_cache_videos(db_vids, fused, batch_size=16)
+    embedding_stats: dict = {}
+    vid_embs = encode_and_cache_videos(db_vids, fused, stats=embedding_stats)
+    timings["embedding_sec"] = embedding_stats.get("elapsed_sec", 0.0)
     detected_niche = _detect_best_niche(vid_embs)
     supabase.table("channels").update({"niche": detected_niche.value}).eq("id", channel_id).execute()
 
@@ -312,6 +385,14 @@ def run_live_analysis_pipeline(job_id: str, username: str, force_refresh: bool =
         "detected_niche": detected_niche.value,
         "videos_crawled": len(db_vids),
         "asr_counts": asr_counts,
+        "videos_total": len(db_vids),
+        "transcripts_reused": reused_count,
+        "videos_transcribed": len(pending_videos),
+        "no_speech": asr_counts["no_speech"],
+        "transcription_errors": asr_counts["failed"],
+        "embedding_batch_size": embedding_stats.get("batch_size"),
+        "embeddings_reused": embedding_stats.get("reused", 0),
+        "embeddings_recomputed": embedding_stats.get("recomputed", 0),
         "remaining_audio_files": remaining_audio,
         "timings": timings,
     }

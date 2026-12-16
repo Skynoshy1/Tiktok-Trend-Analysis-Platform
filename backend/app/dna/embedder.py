@@ -1,3 +1,6 @@
+import hashlib
+import os
+import time
 from typing import Sequence
 
 from sentence_transformers import SentenceTransformer
@@ -7,6 +10,7 @@ from app.dna.taxonomy import NICHE_TAXONOMY
 from app.schemas.contracts import Niche
 
 MODEL_NAME = "BAAI/bge-m3"
+DEFAULT_EMBEDDING_BATCH_SIZE = 4
 _MODEL_CACHE: dict[str, SentenceTransformer] = {}
 _TAXONOMY_EMB_CACHE: dict[Niche, dict[str, list[float]]] = {}
 
@@ -35,13 +39,17 @@ def get_taxonomy_embeddings(
 def encode_and_cache_videos(
     videos: Sequence[dict],
     fused_texts: dict[str, str],
-    batch_size: int = 16,
+    batch_size: int | None = None,
     model_name: str = MODEL_NAME,
+    stats: dict | None = None,
 ) -> dict[str, list[float]]:
     """Return embeddings for videos, using Supabase cache and batch-upserting only new ones."""
     vid_ids = [v["id"] for v in videos]
     if not vid_ids:
+        if stats is not None:
+            stats.update({"batch_size": batch_size or DEFAULT_EMBEDDING_BATCH_SIZE, "reused": 0, "recomputed": 0, "elapsed_sec": 0.0})
         return {}
+    started = time.perf_counter()
 
     existing_res = (
         supabase.table("video_features")
@@ -49,9 +57,15 @@ def encode_and_cache_videos(
         .in_("video_id", vid_ids)
         .execute()
     )
+    effective_batch_size = max(1, batch_size or int(os.getenv("EMBEDDING_BATCH_SIZE", str(DEFAULT_EMBEDDING_BATCH_SIZE))))
     cached: dict[str, list[float]] = {}
+    fingerprints = {
+        video_id: hashlib.sha256(fused_texts[video_id].encode("utf-8")).hexdigest()
+        for video_id in vid_ids if fused_texts.get(video_id)
+    }
     for row in existing_res.data:
-        if row.get("embedding") is not None and row.get("embedding_model") == model_name:
+        expected_model_key = f"{model_name}:{fingerprints.get(row.get('video_id'), '')}"
+        if row.get("embedding") is not None and row.get("embedding_model") == expected_model_key:
             emb = row["embedding"]
             if isinstance(emb, str):
                 emb = [float(x) for x in emb.strip("[]").split(",")]
@@ -61,20 +75,27 @@ def encode_and_cache_videos(
     if to_encode:
         model = get_embedding_model(model_name)
         texts = [fused_texts[v["id"]] for v in to_encode]
-        new_embs = model.encode(texts, batch_size=batch_size, normalize_embeddings=True)
-
         upsert_rows = []
-        for v, emb in zip(to_encode, new_embs):
-            vec = emb.tolist()
-            cached[v["id"]] = vec
-            upsert_rows.append(
-                {
-                    "video_id": v["id"],
+        for offset in range(0, len(to_encode), effective_batch_size):
+            batch_videos = to_encode[offset:offset + effective_batch_size]
+            batch_texts = texts[offset:offset + effective_batch_size]
+            batch_embeddings = model.encode(batch_texts, batch_size=effective_batch_size, normalize_embeddings=True)
+            for video, emb in zip(batch_videos, batch_embeddings):
+                vec = emb.tolist()
+                cached[video["id"]] = vec
+                upsert_rows.append({
+                    "video_id": video["id"],
                     "embedding": vec,
-                    "embedding_model": model_name,
-                }
-            )
-        # Single batch upsert instead of N sequential HTTP calls
+                    "embedding_model": f"{model_name}:{fingerprints[video['id']]}",
+                })
         supabase.table("video_features").upsert(upsert_rows, on_conflict="video_id").execute()
+
+    if stats is not None:
+        stats.update({
+            "batch_size": effective_batch_size,
+            "reused": len(cached) - len(to_encode),
+            "recomputed": len(to_encode),
+            "elapsed_sec": round(time.perf_counter() - started, 3),
+        })
 
     return cached
